@@ -6,7 +6,7 @@ from playwright.sync_api import sync_playwright
 KEYWORD = "モバイルバッテリー 大容量"
 MIN_PRICE = 2000
 MAX_ITEMS = 15
-AFFILIATE_ID = ""
+AFFILIATE_ID = "5a3cab64.ac73a3a7.5a3cab65.30f4e605"
 
 def fetch_rakuten_items():
     items = []
