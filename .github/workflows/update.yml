@@ -1,36 +1,55 @@
 name: Daily Rakuten Price Update
 
+
 on:
+
   schedule:
+
     - cron: '0 22 * * *' # JST 07:00
+
   workflow_dispatch:
 
+
 permissions:
+
   contents: write
 
+
 jobs:
+
   build:
+
     runs-on: ubuntu-latest
+
     steps:
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
+
       - name: Set up Python
         uses: actions/setup-python@v5
+
         with:
+
           python-version: '3.11'
+
 
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
           playwright install chromium --with-deps
 
+
       - name: Run scraping script
         run: python rakuten_scrape_site.py
+
 
       - name: Commit and push updated HTML
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add index.html
+          # v3: index.html だけでなく特化ページ・sitemap.xml・robots.txt・
+          # featured.json もコミット対象にするため全変更を add する
+          git add -A
           git diff --quiet && git diff --staged --quiet || (git commit -m "Auto update prices" && git push)
