@@ -1,8 +1,29 @@
 """
-楽天・Amazon 価格比較ランキングサイト生成スクリプト v2
+楽天・Amazon 価格比較ランキングサイト生成スクリプト v3
 =====================================================
-GitHub Actions (毎日朝7:00 JST) で実行され、楽天市場から5ジャンルの
-人気商品を取得して1ファイルの静的HTML (index.html) を生成する。
+GitHub Actions (毎日朝7:00 JST) で実行され、楽天市場から8ジャンルの
+人気商品を取得して静的HTML (index.html + 特化ページ4件) を生成する。
+
+v3 の改善点:
+  [1] 即時絞り込みフィルター (ページリロードなし)
+      - 各カテゴリ上部にチップボタン(すべて / 送料無料 / 3,000円以下 /
+        5,000円以下 / レビュー4.5以上 / ポイント2倍以上)を追加
+      - 該当件数表示 + 0件時のフォールバック表示(条件リセットボタン付き)
+  [2] お得感バッジの自動表示
+      - カード表示テキストから抽出したポイント倍率・送料無料・レビュー件数・
+        平均点をもとに「ポイント○倍」「送料無料」「レビュー○件突破」
+        「高評価 ★4.5以上」を自動表示(データが無い項目は出さない)
+  [3] 季節特化ページ (専用URL・専用SEO)
+      - ふるさと納税 / クリスマスプレゼント・ギフト / おせち・カニ・年末年始グルメ /
+        冬物家電・防寒グッズ の4ページを {slug}/index.html として生成
+      - 全ページに季節特集ナビ(トップ + 特化ページ4件への導線)を追加
+  [4] 集客の自動化
+      - sitemap.xml / robots.txt をビルド時に静的生成
+        (Workerスクリプト worker.js には同内容の動的エンドポイントも用意)
+      - featured.json をビルド時に生成。Workerの scheduled ハンドラが
+        これを読んで X へ毎日1投稿する(worker.js 参照)。
+        ※ Xアカウント @wnv2ao は2026-12-01の異議申立て却下後も停止中のため、
+        復旧するまで投稿は失敗する。コードは復旧後にそのまま使える。
 
 v2 の改善点:
   [1] 規約遵守・信頼性
@@ -157,6 +178,12 @@ def detect_events(now):
     upcoming.sort(key=lambda e: order.get(e["kind"], 9))
     return active, upcoming
 
+
+# ==========================================
+# Amazon注記 (a_id有無で切り替え)
+# ==========================================
+AMAZON_NOTE_AFFILIATE = "Amazonのボタンは「もしもアフィリエイト」経由のアフィリエイトリンクです。"
+AMAZON_NOTE_SEARCH = "Amazonのボタンは商品検索ページへのリンクです(アフィリエイトリンクではありません)。"
 # ==========================================
 # カテゴリ設定 (SEO文言・ガイド文つき)
 # guide の文言はカテゴリ共通の一般的な選び方アドバイスであり、
@@ -208,6 +235,7 @@ CATEGORIES = [
          "味の好みが分かれるため、初めての銘柄は少量パックから試すのも手です。"),
 ]
 
+
 # ==========================================
 # 価格・レビューの解析
 # ==========================================
@@ -254,6 +282,35 @@ def parse_review(card_text):
         except ValueError:
             pass
     return None, None
+
+
+def parse_point_rate(card_text):
+    """カード表示テキストからポイント倍率をベストエフォートで抽出する。
+
+    検索結果には「ポイント2倍」「ポイント最大10倍」のような表示が出ることがある。
+    取れなければ None。表示が「ポイントアップ」のみ等、数値が無い場合も None。
+    """
+    if not card_text:
+        return None
+    text = re.sub(r"\s+", " ", card_text)
+    m = re.search(r"ポイント[^0-9]{0,6}(\d+(?:\.\d+)?)\s*倍", text)
+    if m:
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def parse_postage_free(card_text):
+    """カード表示テキストに「送料無料」(または送料0円)があれば True。
+
+    楽天の検索結果は送料無料の商品にその旨を表示する。表示が無い場合は
+    送料あり・不明として False を返す(フィルタでは「送料無料確定」のみ対象)。
+    """
+    if not card_text:
+        return False
+    return ("送料無料" in card_text) or ("送料0円" in card_text)
 
 
 def format_price_yen(value):
@@ -306,6 +363,29 @@ def short_comment(item, cat):
         return sentences[0]
     return cat["guide"]["for_who"].split("。")[0] + "。"
 
+
+def badges_for(item):
+    """お得感バッジの自動表示ルール。取得済みデータの事実からのみ判定する。
+
+    返り値は (CSSクラス, 表示テキスト) のリスト。
+    データが取れなかった項目はバッジを出さない(断定しない)。
+    """
+    badges = []
+    rate = item.get("point_rate")
+    if rate is not None and rate >= 2:
+        badges.append(("badge-point", f"ポイント{rate:g}倍"))
+    if item.get("postage_free"):
+        badges.append(("badge-postage", "送料無料"))
+    count = item.get("review_count")
+    if count is not None and count >= 1000:
+        badges.append(("badge-review", f"レビュー{count:,}件突破"))
+    elif count is not None and count >= 100:
+        badges.append(("badge-review", "レビュー100件突破"))
+    score = item.get("review_score")
+    if score is not None and score >= 4.5:
+        badges.append(("badge-high", f"高評価 ★{score}"))
+    return badges
+
 # ==========================================
 # リンク生成
 # ==========================================
@@ -328,6 +408,11 @@ def build_amazon_link(item_title):
 
 # ==========================================
 # スクレイピング
+# 注意: このスクリプトは楽天市場の検索結果ページをスクレイピングしており、
+# 楽天API(楽天市場API)は使っていない。そのため pointRate / postageFlag 等の
+# APIフィールドは存在せず、カードの表示テキストからベストエフォートで抽出する。
+# 楽天側の表示変更で取れなくなった項目は None / False になり、バッジ・
+# フィルタはその項目を出さない(誤った表示はしない)。
 # ==========================================
 def scrape_rakuten_keyword(page, keyword, limit=15):
     url = f"https://search.rakuten.co.jp/search/mall/{urllib.parse.quote(keyword)}/"
@@ -357,7 +442,7 @@ def scrape_rakuten_keyword(page, keyword, limit=15):
             img_el = card.locator("img").first
             img_src = img_el.get_attribute("src") if img_el.count() > 0 else ""
 
-            # レビュー情報はカード全体の表示テキストからベストエフォートで抽出
+            # レビュー・ポイント・送料情報はカード全体の表示テキストから抽出
             try:
                 card_text = card.inner_text()
             except Exception:
@@ -371,6 +456,8 @@ def scrape_rakuten_keyword(page, keyword, limit=15):
                 "price_value": parse_price_value(price_line),
                 "review_score": review_score,
                 "review_count": review_count,
+                "point_rate": parse_point_rate(card_text),
+                "postage_free": parse_postage_free(card_text),
                 "img": img_src,
                 "url": href,  # 商品ページの素のURL(JSON-LD用)
                 "rakuten_url": build_rakuten_link(href),
@@ -379,7 +466,6 @@ def scrape_rakuten_keyword(page, keyword, limit=15):
         except Exception:
             continue
     return items
-
 # ==========================================
 # イベントバナー HTML
 # ==========================================
@@ -434,6 +520,16 @@ def events_json_for_js(active, upcoming):
         }
     return {"active": [ser(e) for e in active],
             "upcoming": [ser(e) for e in upcoming]}
+
+
+# ==========================================
+# イベントバナー HTML (生成時点の判定結果をサーバ側で描画)
+# ==========================================
+def build_banners_html(events):
+    active, upcoming = events
+    out = "".join(event_banner_html(ev) for ev in active)
+    out += "".join(event_banner_html(ev, upcoming=True) for ev in upcoming)
+    return out
 
 # ==========================================
 # 比較表 HTML (各カテゴリの1〜3位)
@@ -492,8 +588,10 @@ def comparison_table_html(cat, items):
 
 # ==========================================
 # 構造化データ (JSON-LD)
+# cats を指定するとそのカテゴリのみの ItemList を作る(特化ページ用)。
 # ==========================================
-def build_json_ld(all_data, now_str):
+def build_json_ld(all_data, now_str, cats=None):
+    cats = cats if cats is not None else CATEGORIES
     graph = [{
         "@type": "WebSite",
         "name": SITE_NAME,
@@ -501,7 +599,7 @@ def build_json_ld(all_data, now_str):
         "inLanguage": "ja",
         "description": "楽天市場とAmazonの価格を毎日自動更新で比較するランキングサイト。",
     }]
-    for cat in CATEGORIES:
+    for cat in cats:
         items = all_data.get(cat["id"], [])
         elements = []
         for it in items:
@@ -542,365 +640,597 @@ def build_json_ld(all_data, now_str):
     }
 
 # ==========================================
-# HTML生成
+# 季節特化カテゴリ (専用ページを持つ)
+# ふるさと納税は CATEGORIES にもあるが、12月の駆け込み需要に合わせて専用ページも作る。
 # ==========================================
-def generate_html(all_data, now=None):
-    now = now or (datetime.datetime.now(datetime.timezone.utc)
-                  + datetime.timedelta(hours=9))
-    now_jst = now.strftime("%Y/%m/%d %H:%M")
-    ym = now.strftime("%Y年%m月")
+def _seasonal(cat_dict, slug):
+    d = dict(cat_dict)
+    d["slug"] = slug
+    return d
 
-    active_events, upcoming_events = detect_events(now)
 
-    # --- SEO: タイトル / description は生成日ベースで動的生成 ---
-    page_title = ("人気商品 楽天・Amazon価格比較ランキング"
-                  f"（{ym}最新）｜モバイルバッテリー・ワイヤレスイヤホン・"
-                  "防災グッズ・ふるさと納税・プロテイン")
-    page_desc = (f"{ym}最新の人気商品ランキングTOP15を5ジャンルで毎日自動更新。"
-                 "楽天市場とAmazonの価格を比較し、レビュー評価と選び方のポイント付きで紹介します。")
+SEASONAL_CATEGORIES = [
+    _seasonal(next(c for c in CATEGORIES if c["id"] == "furusato"), "furusato"),
+    _seasonal(_cat(
+        "christmas", "クリスマスプレゼント・ギフト", "クリスマスプレゼント",
+        "クリスマスプレゼント・ギフト 最安値ランキング（{ym}最新）｜楽天・Amazon価格比較",
+        "{ym}最新のクリスマスプレゼント・ギフトランキングTOP15。楽天とAmazonの価格を毎日自動更新で比較。相手別・予算別の選び方とレビュー評価付き。",
+        "恋人・家族・友達へのクリスマスギフトを価格の安い順に並べています。相手の好みと予算を決めてから選ぶのがコツです。",
+        "恋人・家族・友達へのプレゼントを探している人、予算内で喜ばれるギフトを探している人におすすめです。",
+        "相手の好み・年齢、予算、ラッピング対応の有無、配送日時指定ができるかどうかをチェック。",
+        "人気商品は12月中旬以降に売り切れることがあります。早めの注文を。"), "christmas"),
+    _seasonal(_cat(
+        "osechi", "おせち・カニ・年末年始グルメ", "おせち",
+        "おせち・カニ・年末年始グルメ 最安値ランキング（{ym}最新）｜楽天・Amazon価格比較",
+        "{ym}最新のおせち・カニ・年末年始グルメランキングTOP15。楽天とAmazonの価格を毎日自動更新で比較。人数・配送日の選び方とレビュー評価付き。",
+        "年末年始の食卓を彩るおせち・カニ・グルメを価格の安い順に並べています。人数分と冷蔵・冷凍、配送日の指定が選び方のポイントです。",
+        "家族で囲む年末年始の食卓を用意したい人、おせち・カニを初めて注文する人におすすめです。",
+        "人数分あるか、冷蔵・冷凍の別、配送日の指定、賞味期限をチェック。",
+        "人気のおせち・カニは12月中旬には売り切れることが多いため、早めの予約を。"), "osechi"),
+    _seasonal(_cat(
+        "winter", "冬物家電・防寒グッズ", "防寒グッズ",
+        "冬物家電・防寒グッズ 最安値ランキング（{ym}最新）｜楽天・Amazon価格比較",
+        "{ym}最新の冬物家電・防寒グッズ最安値ランキングTOP15。楽天とAmazonの価格を毎日自動更新で比較。暖かさ・電気代・安全性の選び方とレビュー評価付き。",
+        "ヒーター・電気毛布・防寒小物など、冬を暖かく過ごすアイテムを価格の安い順に並べています。暖かさと電気代のバランスが選び方のコツです。",
+        "寒い部屋を暖かくしたい人、電気代を抑えながら防寒したい人におすすめです。",
+        "暖房能力・対応畳数、消費電力、タイマーや転倒時オフなどの安全機能をチェック。",
+        "暖房器具は火災・低温やけどのリスクがあるため、安全機能と正しい使い方の確認を。"), "winter"),
+]
 
-    # カテゴリ別SEO (タブ切替時にJSで title / description を書き換える用)
-    cat_seo = {}
-    for cat in CATEGORIES:
-        cat_seo[cat["id"]] = {
+# 追加でスクレイピングするキーワード(既存5ジャンル + 新規3ジャンル)
+SEASONAL_KEYWORDS = [c for c in SEASONAL_CATEGORIES if c["id"] not in ("furusato",)]
+
+
+def seasonal_nav_html(active_slug=None):
+    """全ページ共通の季節特集ナビ。トップ + 特化ページ4件への導線。"""
+    home_cls = "season-link active" if active_slug is None else "season-link"
+    links = [f"<a href=\"{SITE_URL}\" class=\"{home_cls}\">トップ</a>"]
+    for cat in SEASONAL_CATEGORIES:
+        cls = "season-link active" if cat["slug"] == active_slug else "season-link"
+        links.append(
+            f"<a href=\"{SITE_URL}{cat['slug']}/\" class=\"{cls}\">"
+            f"{html.escape(cat['name'])}</a>")
+    return ("<nav class=\"season-nav\"><span class=\"season-label\">季節特集</span>"
+            + "".join(links) + "</nav>")
+
+
+# ==========================================
+# フィルタUI (即時絞り込み・ページリロードなし)
+# ==========================================
+FILTER_CHIPS = [
+    ("all", "すべて"),
+    ("postage", "送料無料"),
+    ("price3000", "3,000円以下"),
+    ("price5000", "5,000円以下"),
+    ("review45", "レビュー4.5以上"),
+    ("point2", "ポイント2倍以上"),
+]
+
+
+def card_html(item, cat):
+    """商品カード1件分。フィルタ用の data 属性とお得感バッジ付き。"""
+    # 商品名・画像は楽天の原文のまま(改変・トリミングなし)。
+    safe_title = html.escape(item["title"])
+    safe_price = html.escape(item["price"])
+    # 画像はアスペクト比を保って表示(object-fit: contain、リサイズ加工なし)。
+    if item["img"]:
+        img_tag = (f"<img src=\"{html.escape(item['img'])}\" alt=\"{safe_title}\" "
+                   f"loading=\"lazy\" decoding=\"async\">")
+    else:
+        img_tag = "<div class=\"no-img\">No Image</div>"
+
+    score = item.get("review_score")
+    count = item.get("review_count")
+    if score is not None and count is not None:
+        review_line = f"レビュー平均 ★{score}（{count:,}件）"
+    elif score is not None:
+        review_line = f"レビュー平均 ★{score}"
+    elif count is not None:
+        review_line = f"レビュー {count:,}件"
+    else:
+        review_line = "レビュー情報はリンク先でご確認ください"
+
+    comments = auto_comment(item, cat)
+    reco_text = " ".join(comments) if comments else ""
+    guide = cat["guide"]
+    guide_html = f"""
+        <div class="guide-box">
+            <p class="guide-line"><span class="guide-label">おすすめな人：</span>{html.escape(guide['for_who'])} {html.escape(reco_text)}</p>
+            <p class="guide-line"><span class="guide-label">選び方のポイント：</span>{html.escape(guide['points'])}</p>
+            <p class="guide-line"><span class="guide-label">注意点：</span>{html.escape(guide['caution'])}</p>
+        </div>"""
+
+    # お得感バッジ(取得データの事実からのみ。取れなかった項目は出さない)
+    badges = badges_for(item)
+    badges_html = ""
+    if badges:
+        spans = "".join(
+            f"<span class=\"badge {cls}\">{html.escape(text)}</span>"
+            for cls, text in badges)
+        badges_html = f"<div class=\"badges\">{spans}</div>"
+
+    # フィルタ用の data 属性(不明な項目は空文字 = その条件では対象外)
+    price_attr = "" if item.get("price_value") is None else str(item["price_value"])
+    review_attr = "" if score is None else str(score)
+    postage_attr = "1" if item.get("postage_free") else "0"
+    point_attr = "" if item.get("point_rate") is None else str(item["point_rate"])
+
+    return f"""
+    <article class="item-card" data-price="{price_attr}" data-review="{review_attr}" data-postage="{postage_attr}" data-point="{point_attr}">
+        <div class="rank-badge rank-{item['rank']}">{item['rank']}位</div>
+        <div class="item-img">{img_tag}</div>
+        <div class="item-info">
+            {badges_html}
+            <h3 class="item-title">{safe_title}</h3>
+            <div class="item-price">{safe_price}</div>
+            <div class="review-line">{html.escape(review_line)}</div>
+            {guide_html}
+            <p class="price-note">{PRICE_NOTE}</p>
+            <div class="btn-group">
+                <a href="{html.escape(item['rakuten_url'])}" target="_blank" rel="nofollow sponsored noopener" class="btn btn-rakuten">楽天市場で詳細・最新価格を見る</a>
+                <a href="{html.escape(item['amazon_url'])}" target="_blank" rel="nofollow sponsored noopener" class="btn btn-amazon">Amazonで価格を見る</a>
+            </div>
+        </div>
+    </article>
+    """
+
+
+def category_section_html(cat, items, display_style="block"):
+    """カテゴリ1件分のセクション(比較表 + フィルタUI + 商品カード)。トップ・特化ページ共通。"""
+    items = sort_by_price(list(items))
+    cards_html = "".join(card_html(item, cat) for item in items)
+    if not cards_html:
+        cards_html = '<p class="empty-msg">現在データを取得中です。次回の自動更新をお待ちください。</p>'
+
+    chips_html = "".join(
+        f"<button class=\"chip{' active' if key == 'all' else ''}\" "
+        f"data-filter=\"{key}\" "
+        f"onclick=\"applyFilter('{cat['id']}', '{key}', this)\">{label}</button>"
+        for key, label in FILTER_CHIPS)
+
+    compare_html = comparison_table_html(cat, items)
+    return f"""
+    <section id="sec-{cat['id']}" class="category-section" style="display: {display_style};">
+        <h2 class="section-title">{html.escape(cat['name'])} 人気ランキング TOP{len(items)}</h2>
+        <p class="section-intro">{html.escape(cat['intro'])}</p>
+        {compare_html}
+        <div class="filter-bar">
+            <div class="chips">{chips_html}</div>
+            <div class="filter-count" id="count-{cat['id']}">該当：{len(items)}件</div>
+        </div>
+        <div class="filter-empty" id="empty-{cat['id']}" style="display: none;">
+            <p>条件に合う商品がありませんでした。条件を変えてお試しください。</p>
+            <button class="chip" onclick="resetFilter('{cat['id']}')">条件をリセット</button>
+        </div>
+        <div class="item-list">
+            {cards_html}
+        </div>
+    </section>
+    """
+
+# ==========================================
+# トップページ生成
+# ==========================================
+def generate_html(all_data, now_jst, events):
+    ym = now_jst.strftime("%Y年%m月")
+    amazon_note = (AMAZON_NOTE_AFFILIATE if MOSHIMO_AMAZON_AID else AMAZON_NOTE_SEARCH)
+
+    sections = ""
+    tabs = ""
+    tab_meta = {}
+    for i, cat in enumerate(CATEGORIES):
+        items = sort_by_price(list(all_data.get(cat["id"], [])))
+        active = " active" if i == 0 else ""
+        tabs += (f"<button class=\"tab-btn{active}\" "
+                 f"onclick=\"switchTab('{cat['id']}', this)\">{html.escape(cat['name'])}</button>")
+        sections += category_section_html(cat, items, display_style="block" if i == 0 else "none")
+        tab_meta[cat["id"]] = {
             "title": cat["seo_title"].format(ym=ym),
             "desc": cat["seo_desc"].format(ym=ym),
         }
-    cat_seo_json = json.dumps(cat_seo, ensure_ascii=False)
 
-    # --- イベントバナー (生成時点の判定結果をサーバ側で描画) ---
-    banners_html = "".join(event_banner_html(ev) for ev in active_events)
-    banners_html += "".join(event_banner_html(ev, upcoming=True)
-                            for ev in upcoming_events)
-    events_js_json = json.dumps(events_json_for_js(active_events, upcoming_events),
-                                ensure_ascii=False)
+    page_title = f"人気商品 楽天・Amazon価格比較ランキング（{ym}最新）｜毎日自動更新"
+    page_desc = (f"{ym}最新。楽天市場とAmazonの価格を毎日自動更新で比較。"
+                 "モバイルバッテリー・ワイヤレスイヤホン・防災グッズ・"
+                 "ふるさと納税・プロテインの人気商品を価格の安い順にランキング。")
+    banners_html = build_banners_html(events)
+    json_ld = build_json_ld(all_data, now_jst.strftime("%Y-%m-%d"))
+    return render_page(
+        page_title=page_title, page_desc=page_desc,
+        h1="人気商品 楽天・Amazon価格比較ランキング",
+        show_tabs=True, tabs_html=tabs, sections_html=sections,
+        banners_html=banners_html, nav_html_str=seasonal_nav_html(None),
+        json_ld=json_ld, now_jst=now_jst, amazon_note=amazon_note,
+        tab_meta=tab_meta, events=events)
 
-    # --- フッターのAmazon注記 (a_id有無で切り替え) ---
-    if MOSHIMO_AMAZON_AID:
-        amazon_note = "Amazonのボタンは「もしもアフィリエイト」経由のアフィリエイトリンクです。"
-    else:
-        amazon_note = "Amazonのボタンは商品検索ページへのリンクです(アフィリエイトリンクではありません)。"
 
-    tabs_html = ""
-    sections_html = ""
+# ==========================================
+# 季節特化ページ生成 (専用URL・専用SEO)
+# ==========================================
+def build_category_page(cat, items, now_jst, events):
+    ym = now_jst.strftime("%Y年%m月")
+    amazon_note = (AMAZON_NOTE_AFFILIATE if MOSHIMO_AMAZON_AID else AMAZON_NOTE_SEARCH)
+    section = category_section_html(cat, items, display_style="block")
+    banners_html = build_banners_html(events)
+    json_ld = build_json_ld(
+        {cat["id"]: sort_by_price(list(items))},
+        now_jst.strftime("%Y-%m-%d"), cats=[cat])
+    return render_page(
+        page_title=cat["seo_title"].format(ym=ym),
+        page_desc=cat["seo_desc"].format(ym=ym),
+        h1=f"{cat['name']} 人気ランキング",
+        show_tabs=False, tabs_html="", sections_html=section,
+        banners_html=banners_html, nav_html_str=seasonal_nav_html(cat["slug"]),
+        json_ld=json_ld, now_jst=now_jst, amazon_note=amazon_note,
+        canonical=f"{SITE_URL}{cat['slug']}/", tab_meta={}, events=events)
 
-    for idx, cat in enumerate(CATEGORIES):
-        active_class = "active" if idx == 0 else ""
-        display_style = "block" if idx == 0 else "none"
-        tabs_html += (f"<button class=\"tab-btn {active_class}\" "
-                      f"onclick=\"switchTab('{cat['id']}', this)\">"
-                      f"{html.escape(cat['name'])}</button>\n")
 
-        items = sort_by_price(list(all_data.get(cat["id"], [])))
-        cards_html = ""
-        for item in items:
-            # 商品名・画像は楽天の原文のまま(改変・トリミングなし)。
-            safe_title = html.escape(item["title"])
-            safe_price = html.escape(item["price"])
-            # 画像はアスペクト比を保って表示(object-fit: contain、リサイズ加工なし)。
-            if item["img"]:
-                img_tag = (f"<img src=\"{html.escape(item['img'])}\" alt=\"{safe_title}\" "
-                           f"loading=\"lazy\" decoding=\"async\">")
-            else:
-                img_tag = "<div class=\"no-img\">No Image</div>"
+# ==========================================
+# sitemap.xml / robots.txt (静的ファイルとして生成・コミット)
+# Workerスクリプト(worker.js)にも同内容の動的エンドポイントがある。
+# 現在の構成(Workers Static Assets)ではこちらの静的ファイルが配信される。
+# ==========================================
+def build_sitemap_xml(now_jst):
+    lastmod = now_jst.strftime("%Y-%m-%d")
+    urls = [(SITE_URL, "1.0")]
+    for cat in SEASONAL_CATEGORIES:
+        urls.append((f"{SITE_URL}{cat['slug']}/", "0.8"))
+    entries = "".join(
+        f"  <url><loc>{loc}</loc><lastmod>{lastmod}</lastmod>"
+        f"<changefreq>daily</changefreq><priority>{p}</priority></url>\n"
+        for loc, p in urls)
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            + entries + '</urlset>\n')
 
-            score = item.get("review_score")
-            count = item.get("review_count")
-            if score is not None and count is not None:
-                review_line = f"レビュー平均 ★{score}（{count:,}件）"
-            elif score is not None:
-                review_line = f"レビュー平均 ★{score}"
-            elif count is not None:
-                review_line = f"レビュー {count:,}件"
-            else:
-                review_line = "レビュー情報はリンク先でご確認ください"
 
-            comments = auto_comment(item, cat)
-            reco_text = " ".join(comments) if comments else ""
-            guide = cat["guide"]
-            guide_html = f"""
-                <div class="guide-box">
-                    <p class="guide-line"><span class="guide-label">おすすめな人：</span>{html.escape(guide['for_who'])} {html.escape(reco_text)}</p>
-                    <p class="guide-line"><span class="guide-label">選び方のポイント：</span>{html.escape(guide['points'])}</p>
-                    <p class="guide-line"><span class="guide-label">注意点：</span>{html.escape(guide['caution'])}</p>
-                </div>"""
+def build_robots_txt():
+    return ("User-agent: *\n"
+            "Allow: /\n\n"
+            f"Sitemap: {SITE_URL}sitemap.xml\n")
 
-            cards_html += f"""
-            <article class="item-card">
-                <div class="rank-badge rank-{item['rank']}">{item['rank']}位</div>
-                <div class="item-img">{img_tag}</div>
-                <div class="item-info">
-                    <h3 class="item-title">{safe_title}</h3>
-                    <div class="item-price">{safe_price}</div>
-                    <div class="review-line">{html.escape(review_line)}</div>
-                    {guide_html}
-                    <p class="price-note">{PRICE_NOTE}</p>
-                    <div class="btn-group">
-                        <a href="{html.escape(item['rakuten_url'])}" target="_blank" rel="nofollow sponsored noopener" class="btn btn-rakuten">楽天市場で詳細・最新価格を見る</a>
-                        <a href="{html.escape(item['amazon_url'])}" target="_blank" rel="nofollow sponsored noopener" class="btn btn-amazon">Amazonで価格を見る</a>
-                    </div>
-                </div>
-            </article>
-            """
 
-        if not cards_html:
-            cards_html = '<p class="empty-msg">現在データを取得中です。次回の自動更新をお待ちください。</p>'
+# ==========================================
+# featured.json (X自動投稿の元ネタ。毎日ビルド時に更新)
+# Workerの scheduled ハンドラがこれを読んで投稿文を作る。
+# ==========================================
+def build_featured_json(all_data, now_jst, events):
+    active, upcoming = events
+    # 日替わりで注目カテゴリを回す(全8ジャンルを循環)。1日1投稿。
+    cats = CATEGORIES + SEASONAL_KEYWORDS
+    featured_cat = cats[now_jst.timetuple().tm_yday % len(cats)]
+    items = sort_by_price(list(all_data.get(featured_cat["id"], [])))
+    if not items:
+        # 回ってきたカテゴリが取得失敗で空の場合、商品があるカテゴリにフォールバック
+        for c in cats:
+            items = sort_by_price(list(all_data.get(c["id"], [])))
+            if items:
+                featured_cat = c
+                break
+    rank1 = items[0] if items else None
+    data = {
+        "date": now_jst.strftime("%Y-%m-%d"),
+        "updated": now_jst.strftime("%Y/%m/%d %H:%M"),
+        "featured_category": featured_cat["id"],
+        "featured_category_name": featured_cat["name"],
+        "rank1": ({
+            "title": rank1["title"],
+            "price": rank1["price"],
+            "price_value": rank1["price_value"],
+            "url": rank1["rakuten_url"],
+        } if rank1 else None),
+        "events": [name for name, _, _ in active],
+        "five_zero": any(name == "5と0のつく日" for name, _, _ in active),
+        "site_url": SITE_URL,
+    }
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
-        compare_html = comparison_table_html(cat, items)
-        sections_html += f"""
-        <section id="sec-{cat['id']}" class="category-section" style="display: {display_style};">
-            <h2 class="section-title">{html.escape(cat['name'])} 人気ランキング TOP{len(items)}</h2>
-            <p class="section-intro">{html.escape(cat['intro'])}</p>
-            {compare_html}
-            <div class="item-list">
-                {cards_html}
-            </div>
-        </section>
-        """
-
-    json_ld = json.dumps(build_json_ld(
-        {cat["id"]: sort_by_price(list(all_data.get(cat["id"], [])))
-         for cat in CATEGORIES}, now_jst), ensure_ascii=False)
-
-    return f"""<!DOCTYPE html>
+# ==========================================
+# ページ全体テンプレート (トップ・特化ページ共通)
+# ==========================================
+def render_page(*, page_title, page_desc, h1, show_tabs, tabs_html, sections_html,
+                banners_html, nav_html_str, json_ld, now_jst, amazon_note,
+                canonical=None, tab_meta=None, events=None):
+    ym = now_jst.strftime("%Y年%m月")
+    updated_str = now_jst.strftime("%Y/%m/%d %H:%M")
+    json_ld_str = json.dumps(json_ld, ensure_ascii=False)
+    tab_meta_json = json.dumps(tab_meta or {}, ensure_ascii=False)
+    events_json = (json.dumps(events_json_for_js(*events), ensure_ascii=False)
+                   if events else "null")
+    canonical_url = canonical or SITE_URL
+    tab_bar_html = f'<div class="tab-bar">{tabs_html}</div>' if show_tabs else ""
+    head_html = f"""<!DOCTYPE html>
 <html lang="ja">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{html.escape(page_title)}</title>
-    <meta name="description" content="{html.escape(page_desc)}">
-    <link rel="canonical" href="{SITE_URL}">
-    <meta property="og:type" content="website">
-    <meta property="og:title" content="{html.escape(page_title)}">
-    <meta property="og:description" content="{html.escape(page_desc)}">
-    <meta property="og:url" content="{SITE_URL}">
-    <meta property="og:site_name" content="{html.escape(SITE_NAME)}">
-    <script type="application/ld+json">{json_ld}</script>
-    <style>
-        /* ===== モバイルファースト ===== */
-        :root {{
-            --rakuten: #bf0000;
-            --amazon: #ff9900;
-            --bg: #f4f6f9;
-            --card: #ffffff;
-            --text: #222222;
-            --muted: #64748b;
-        }}
-        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif; background: var(--bg); color: var(--text); line-height: 1.6; }}
-        /* [1] PR表記: ページ最上部の目立つ位置に常時表示 */
-        .pr-notice {{ background: #fef3c7; color: #92400e; border-bottom: 2px solid #f59e0b; padding: 10px 14px; text-align: center; font-size: 0.9rem; font-weight: bold; }}
-        .pr-notice small {{ display: block; font-weight: normal; font-size: 0.78rem; margin-top: 2px; }}
-        header {{ background: #1e293b; color: #fff; padding: 20px 16px; text-align: center; }}
-        header h1 {{ font-size: 1.35rem; margin-bottom: 6px; line-height: 1.4; }}
-        .update-time {{ font-size: 0.9rem; color: #e2e8f0; font-weight: bold; }}
-        .update-note {{ font-size: 0.78rem; color: #cbd5e1; margin-top: 2px; }}
-        /* イベントバナー */
-        .event-banner {{ max-width: 900px; margin: 12px auto 0; padding: 12px 16px; border-radius: 10px; color: #fff; background: linear-gradient(135deg, #dc2626, #ea580c); box-shadow: 0 2px 8px rgba(0,0,0,0.15); }}
-        .event-banner.event-marathon {{ background: linear-gradient(135deg, #7c3aed, #db2777); }}
-        .event-banner.event-thanksgiving {{ background: linear-gradient(135deg, #0f766e, #059669); }}
-        .event-banner.event-five-zero {{ background: linear-gradient(135deg, #1d4ed8, #0284c7); }}
-        .event-banner.event-upcoming {{ background: #475569; }}
-        .event-title {{ font-size: 1rem; font-weight: bold; }}
-        .event-pred {{ background: #fff; color: #dc2626; font-size: 0.72rem; padding: 1px 6px; border-radius: 999px; vertical-align: middle; }}
-        .event-sub {{ font-size: 0.82rem; margin-top: 4px; }}
-        .event-sub a {{ color: #fff; font-weight: bold; text-decoration: underline; }}
-        .tab-bar {{ display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; padding: 12px; background: #fff; border-bottom: 1px solid #e2e8f0; position: sticky; top: 0; z-index: 100; }}
-        .tab-btn {{ padding: 10px 16px; border: 1px solid #cbd5e1; border-radius: 999px; background: #f8fafc; color: #334155; font-size: 0.9rem; font-weight: bold; cursor: pointer; min-height: 44px; }}
-        .tab-btn.active {{ background: #1e293b; color: #fff; border-color: #1e293b; }}
-        main {{ max-width: 900px; margin: 16px auto; padding: 0 12px 24px; }}
-        .section-title {{ font-size: 1.2rem; margin-bottom: 8px; padding-left: 10px; border-left: 4px solid var(--rakuten); }}
-        .section-intro {{ font-size: 0.88rem; color: #475569; margin-bottom: 16px; }}
-        /* 比較表 */
-        .compare-block {{ background: #fff; border-radius: 10px; padding: 14px; margin-bottom: 18px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); }}
-        .compare-title {{ font-size: 1rem; margin-bottom: 4px; }}
-        .compare-range {{ font-size: 0.85rem; color: var(--muted); margin-bottom: 8px; }}
-        .compare-wrap {{ overflow-x: auto; -webkit-overflow-scrolling: touch; }}
-        .compare-table {{ width: 100%; min-width: 560px; border-collapse: collapse; font-size: 0.85rem; }}
-        .compare-table th, .compare-table td {{ border: 1px solid #e2e8f0; padding: 8px; text-align: left; vertical-align: top; }}
-        .compare-table thead th {{ background: #1e293b; color: #fff; text-align: center; }}
-        .compare-table tbody th {{ background: #f8fafc; white-space: nowrap; width: 92px; }}
-        .compare-price {{ font-weight: bold; color: var(--rakuten); white-space: nowrap; }}
-        /* 商品カード */
-        .item-list {{ display: flex; flex-direction: column; gap: 16px; }}
-        .item-card {{ background: var(--card); border-radius: 10px; padding: 16px 14px 14px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); position: relative; }}
-        .rank-badge {{ position: absolute; top: 0; left: 0; background: #475569; color: #fff; font-size: 0.8rem; font-weight: bold; padding: 3px 10px; border-radius: 10px 0 8px 0; }}
-        .rank-1 {{ background: #d97706; }}
-        .rank-2 {{ background: #64748b; }}
-        .rank-3 {{ background: #b45309; }}
-        /* 画像は原文のまま・アスペクト比を保って表示(トリミング・リサイズ加工なし) */
-        .item-img {{ width: 150px; height: 150px; margin: 12px auto 8px; display: flex; align-items: center; justify-content: center; background: #fff; }}
-        .item-img img {{ max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; border-radius: 6px; }}
-        .item-info {{ min-width: 0; }}
-        .item-title {{ font-size: 0.98rem; font-weight: 600; margin-bottom: 8px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }}
-        .item-price {{ font-size: 1.3rem; font-weight: bold; color: var(--rakuten); margin-bottom: 2px; }}
-        .review-line {{ font-size: 0.85rem; color: #b45309; font-weight: bold; margin-bottom: 8px; }}
-        .guide-box {{ background: #f8fafc; border-left: 3px solid #0ea5e9; border-radius: 0 6px 6px 0; padding: 10px 12px; margin-bottom: 10px; }}
-        .guide-line {{ font-size: 0.85rem; margin-bottom: 4px; }}
-        .guide-line:last-child {{ margin-bottom: 0; }}
-        .guide-label {{ font-weight: bold; }}
-        .price-note {{ font-size: 0.75rem; color: var(--muted); margin-bottom: 10px; }}
-        .btn-group {{ display: flex; flex-direction: column; gap: 8px; }}
-        /* [2] 親指で押しやすい幅広CTA (高さ48px以上・全幅) */
-        .btn {{ display: flex; align-items: center; justify-content: center; min-height: 48px; width: 100%; text-align: center; padding: 12px 16px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 1rem; }}
-        .btn-rakuten {{ background: var(--rakuten); color: #fff; }}
-        .btn-amazon {{ background: var(--amazon); color: #111; }}
-        footer {{ text-align: center; padding: 24px 12px; font-size: 0.8rem; color: var(--muted); background: #fff; border-top: 1px solid #e2e8f0; }}
-        footer p {{ margin-bottom: 6px; }}
-        .empty-msg {{ background: #fff; border-radius: 10px; padding: 20px; text-align: center; }}
-        /* ===== 幅700px以上(タブレット・PC) ===== */
-        @media (min-width: 700px) {{
-            header h1 {{ font-size: 1.6rem; }}
-            .item-card {{ display: flex; gap: 16px; align-items: flex-start; }}
-            .item-img {{ width: 150px; height: 150px; flex-shrink: 0; margin: 14px 0 0; }}
-            .item-info {{ flex: 1; }}
-            .btn-group {{ flex-direction: row; }}
-            .btn {{ width: auto; flex: 1; }}
-        }}
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{html.escape(page_title)}</title>
+<meta name="description" content="{html.escape(page_desc)}">
+<link rel="canonical" href="{html.escape(canonical_url)}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{html.escape(page_title)}">
+<meta property="og:description" content="{html.escape(page_desc)}">
+<meta property="og:url" content="{html.escape(canonical_url)}">
+<script type="application/ld+json">{json_ld_str}</script>
+<style>
+* {{ box-sizing: border-box; margin: 0; padding: 0; }}
+body {{ font-family: -apple-system, "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif; background: #f5f5f5; color: #333; line-height: 1.6; }}
+.pr-bar {{ background: #fff3cd; border-bottom: 2px solid #e6a817; padding: 10px 14px; text-align: center; }}
+.pr-text {{ font-weight: bold; font-size: 14px; color: #7a5c00; }}
+.pr-sub {{ font-size: 11px; color: #8a6d1a; margin-top: 2px; }}
+.header {{ text-align: center; padding: 20px 14px 10px; background: #fff; }}
+.header h1 {{ font-size: 20px; margin-bottom: 6px; }}
+.last-updated {{ font-size: 12px; color: #666; }}
+.site-note {{ font-size: 12px; color: #888; }}
+.season-nav {{ display: flex; gap: 6px; align-items: center; overflow-x: auto; background: #fff; border-top: 1px solid #eee; border-bottom: 1px solid #eee; padding: 8px 10px; }}
+.season-label {{ font-size: 12px; font-weight: bold; color: #c0392b; white-space: nowrap; }}
+.season-link {{ display: inline-block; white-space: nowrap; font-size: 13px; padding: 6px 12px; border: 1px solid #ddd; border-radius: 999px; color: #333; text-decoration: none; background: #f9f9f9; }}
+.season-link.active {{ background: #c0392b; color: #fff; border-color: #c0392b; }}
+.event-banner {{ max-width: 900px; margin: 12px auto 0; padding: 12px 16px; border-radius: 10px; color: #fff; background: linear-gradient(135deg, #dc2626, #ea580c); box-shadow: 0 2px 8px rgba(0,0,0,0.15); }}
+.event-banner.event-marathon {{ background: linear-gradient(135deg, #7c3aed, #db2777); }}
+.event-banner.event-thanksgiving {{ background: linear-gradient(135deg, #0f766e, #059669); }}
+.event-banner.event-five-zero {{ background: linear-gradient(135deg, #1d4ed8, #0284c7); }}
+.event-banner.event-upcoming {{ background: #475569; }}
+.event-banner a {{ color: #fff; }}
+.event-title {{ font-weight: bold; font-size: 15px; }}
+.event-sub {{ font-size: 12px; margin-top: 4px; }}
+.event-pred {{ background: rgba(255,255,255,0.25); padding: 1px 6px; border-radius: 999px; font-size: 11px; }}
+.tab-bar {{ display: flex; flex-wrap: wrap; gap: 6px; padding: 12px 10px 4px; justify-content: center; background: #fff; }}
+.tab-btn {{ padding: 8px 14px; border: 1px solid #ddd; border-radius: 999px; background: #f9f9f9; font-size: 13px; cursor: pointer; }}
+.tab-btn.active {{ background: #2d3436; color: #fff; border-color: #2d3436; }}
+.category-section {{ max-width: 1100px; margin: 0 auto; padding: 8px 12px 28px; }}
+.section-title {{ font-size: 18px; margin: 12px 0 4px; }}
+.section-intro {{ font-size: 13px; color: #555; margin-bottom: 12px; }}
+.compare-block {{ background: #fff; border: 1px solid #e0e0e0; border-radius: 8px; padding: 12px; margin-bottom: 16px; }}
+.compare-title {{ font-size: 15px; margin-bottom: 6px; }}
+.compare-range {{ font-size: 13px; font-weight: bold; color: #c0392b; margin-bottom: 6px; }}
+.compare-wrap {{ overflow-x: auto; }}
+.compare-table {{ width: 100%; border-collapse: collapse; font-size: 13px; min-width: 520px; }}
+.compare-table th, .compare-table td {{ border: 1px solid #ddd; padding: 6px 8px; text-align: left; vertical-align: top; }}
+.compare-table thead th {{ background: #f0f0f0; }}
+.compare-table tbody th {{ background: #fafafa; white-space: nowrap; width: 90px; }}
+.compare-price {{ font-weight: bold; color: #c0392b; }}
+.filter-bar {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }}
+.chips {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+.chip {{ padding: 7px 13px; border: 1px solid #ddd; border-radius: 999px; background: #fff; font-size: 13px; cursor: pointer; }}
+.chip.active {{ background: #0984e3; color: #fff; border-color: #0984e3; }}
+.filter-count {{ font-size: 13px; font-weight: bold; color: #555; margin-left: auto; }}
+.filter-empty {{ background: #fff; border: 1px dashed #ccc; border-radius: 8px; padding: 16px; text-align: center; margin-bottom: 12px; }}
+.filter-empty p {{ font-size: 13px; color: #555; margin-bottom: 10px; }}
+.empty-msg {{ font-size: 13px; color: #888; padding: 12px; }}
+.item-list {{ display: flex; flex-direction: column; gap: 16px; }}
+.item-card {{ position: relative; display: flex; flex-direction: column; background: #fff; border: 1px solid #e0e0e0; border-radius: 10px; overflow: hidden; }}
+.rank-badge {{ position: absolute; top: 8px; left: 8px; z-index: 2; background: #2d3436; color: #fff; font-weight: bold; font-size: 13px; padding: 4px 10px; border-radius: 999px; }}
+.rank-1 {{ background: #d4a017; }}
+.rank-2 {{ background: #7f8c8d; }}
+.rank-3 {{ background: #b56a32; }}
+.item-img {{ background: #fafafa; text-align: center; padding: 8px; }}
+.item-img img {{ max-width: 100%; max-height: 220px; object-fit: contain; }}
+.no-img {{ color: #aaa; padding: 40px 0; font-size: 13px; }}
+.item-info {{ padding: 12px 14px 14px; }}
+.badges {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }}
+.badge {{ display: inline-block; font-size: 12px; font-weight: bold; padding: 3px 9px; border-radius: 999px; color: #fff; }}
+.badge-point {{ background: #e17055; }}
+.badge-postage {{ background: #00b894; }}
+.badge-review {{ background: #0984e3; }}
+.badge-high {{ background: #f39c12; }}
+.item-title {{ font-size: 15px; margin-bottom: 6px; }}
+.item-price {{ font-size: 19px; font-weight: bold; color: #c0392b; margin-bottom: 4px; }}
+.review-line {{ font-size: 13px; color: #555; margin-bottom: 8px; }}
+.guide-box {{ background: #f8f9fa; border-left: 3px solid #74b9ff; border-radius: 4px; padding: 8px 10px; margin-bottom: 8px; font-size: 13px; }}
+.guide-line {{ margin-bottom: 4px; }}
+.guide-label {{ font-weight: bold; }}
+.price-note {{ font-size: 11px; color: #888; margin-bottom: 10px; }}
+.btn-group {{ display: flex; flex-direction: column; gap: 8px; }}
+.btn {{ display: block; text-align: center; padding: 13px 10px; border-radius: 8px; font-size: 15px; font-weight: bold; text-decoration: none; min-height: 48px; line-height: 1.4; }}
+.btn-rakuten {{ background: #bf0000; color: #fff; }}
+.btn-amazon {{ background: #ff9900; color: #111; }}
+.footer {{ background: #2d3436; color: #dfe6e9; font-size: 12px; padding: 18px 14px; text-align: center; }}
+.footer p {{ margin-bottom: 6px; }}
+.footer-note {{ color: #b2bec3; }}
+@media (min-width: 700px) {{
+    .header h1 {{ font-size: 26px; }}
+    .item-card {{ flex-direction: row; }}
+    .item-img {{ width: 240px; flex-shrink: 0; }}
+    .item-info {{ flex: 1; }}
+    .btn-group {{ flex-direction: row; }}
+    .btn {{ flex: 1; }}
+}}
+</style>
 </head>
+"""
+    body_html = f"""
 <body>
-    <div class="pr-notice">{PR_NOTICE}<small>当サイトのリンクから商品を購入すると、サイト運営者に紹介料が支払われる場合があります。{html.escape(amazon_note)}</small></div>
-    <header>
-        <h1>人気商品 楽天・Amazon価格比較ランキング</h1>
-        <div class="update-time">最終自動更新: {now_jst}（毎日朝7:00更新）</div>
-        <div class="update-note">価格は取得時点のものです。購入前にリンク先で最新価格をご確認ください。</div>
-    </header>
-    <div id="event-banners">
-        {banners_html}
+    <div class="pr-bar">
+        <p class="pr-text">{PR_NOTICE}</p>
+        <p class="pr-sub">このページの商品リンクを経由して購入されると、運営者に紹介料が支払われる場合があります。{html.escape(amazon_note)}</p>
     </div>
-    <nav class="tab-bar">
-        {tabs_html}
-    </nav>
+    <header class="header">
+        <h1>{html.escape(h1)}</h1>
+        <p class="last-updated">最終自動更新: {updated_str}（毎日朝7時ごろ自動更新）｜価格は取得時点のものです</p>
+        <p class="site-note">楽天市場とAmazonの価格を毎日自動更新で比較しています。</p>
+    </header>
+    {nav_html_str}
+    <div id="event-banners">{banners_html}</div>
+    {tab_bar_html}
     <main>
         {sections_html}
     </main>
-    <footer>
+    <footer class="footer">
         <p>{PR_NOTICE}</p>
-        <p>{html.escape(amazon_note)}</p>
-        <p>※本サイトはアフィリエイトプログラムに参加しています。価格・在庫・ポイント倍率は変動します。最新情報は各ショップの商品ページでご確認ください。</p>
-        <p>※商品画像・商品名は楽天市場の情報をそのまま表示しています。最終更新: {now_jst}</p>
+        <p>当サイトは楽天アフィリエイト・Amazonアソシエイト(もしもアフィリエイト経由)のプログラムに参加しています。{html.escape(amazon_note)}</p>
+        <p>価格・在庫・ポイント倍率は常に変動します。最新の情報はリンク先の各ショップでご確認ください。商品画像・商品名は楽天市場の表示原文のまま掲載しています。</p>
+        <p class="footer-note">※ふるさと納税はポイント付与の対象外です(2025年10月1日以降の制度)。</p>
     </footer>
     <script>
-        const CAT_SEO = {cat_seo_json};
-        const EVENT_DATA = {events_js_json};
-        function switchTab(catId, btn) {{
-            document.querySelectorAll('.category-section').forEach(el => el.style.display = 'none');
-            document.getElementById('sec-' + catId).style.display = 'block';
-            document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-            // カテゴリ別のSEOタイトル / description に切り替え
-            const seo = CAT_SEO[catId];
-            if (seo) {{
-                document.title = seo.title;
-                const meta = document.querySelector('meta[name="description"]');
-                if (meta) meta.setAttribute('content', seo.desc);
-            }}
-            window.scrollTo({{ top: 0, behavior: 'smooth' }});
+    const TAB_META = {tab_meta_json};
+    function switchTab(catId, btn) {{
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        if (btn) btn.classList.add('active');
+        document.querySelectorAll('.category-section').forEach(sec => {{
+            sec.style.display = (sec.id === 'sec-' + catId) ? 'block' : 'none';
+        }});
+        if (TAB_META[catId]) {{
+            document.title = TAB_META[catId].title;
+            const meta = document.querySelector('meta[name="description"]');
+            if (meta) meta.setAttribute('content', TAB_META[catId].desc);
         }}
-        // イベントバナーの読み込み時再判定(生成は毎朝7時だが、20時開始のセール等に
-        // 日中の閲覧でも対応するため、閲覧時の日本時間で判定し直して不足分を追加する)
-        function jstNow() {{
-            const d = new Date();
-            return new Date(d.getTime() + (d.getTimezoneOffset() + 540) * 60000);
+        window.scrollTo({{ top: 0, behavior: 'smooth' }});
+    }}
+    function applyFilter(sectionId, key, btn) {{
+        const sec = document.getElementById('sec-' + sectionId);
+        if (!sec) return;
+        const cards = sec.querySelectorAll('.item-card');
+        let shown = 0;
+        cards.forEach(card => {{
+            const price = card.dataset.price === '' ? null : parseInt(card.dataset.price, 10);
+            const review = card.dataset.review === '' ? null : parseFloat(card.dataset.review);
+            const postage = card.dataset.postage === '1';
+            const point = card.dataset.point === '' ? null : parseFloat(card.dataset.point);
+            let ok = true;
+            if (key === 'postage') ok = postage;
+            else if (key === 'price3000') ok = price !== null && price <= 3000;
+            else if (key === 'price5000') ok = price !== null && price <= 5000;
+            else if (key === 'review45') ok = review !== null && review >= 4.5;
+            else if (key === 'point2') ok = point !== null && point >= 2;
+            card.style.display = ok ? '' : 'none';
+            if (ok) shown++;
+        }});
+        const countEl = document.getElementById('count-' + sectionId);
+        if (countEl) countEl.textContent = '該当：' + shown + '件';
+        const emptyEl = document.getElementById('empty-' + sectionId);
+        if (emptyEl) emptyEl.style.display = shown === 0 ? 'block' : 'none';
+        sec.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+        if (btn) btn.classList.add('active');
+    }}
+    function resetFilter(sectionId) {{
+        const btn = document.querySelector('#sec-' + sectionId + ' .chip[data-filter="all"]');
+        if (btn) btn.click();
+    }}
+    const EVENT_DATA = {events_json};
+    function jstNow() {{
+        const d = new Date();
+        return new Date(d.getTime() + (d.getTimezoneOffset() + 540) * 60000);
+    }}
+    function fmtPeriod(start, end) {{
+        const s = new Date(start), e = new Date(end);
+        const p = (x) => x.getMonth() + 1 + '/' + x.getDate() + ' ' +
+            String(x.getHours()).padStart(2, '0') + ':' + String(x.getMinutes()).padStart(2, '0');
+        return p(s) + '〜' + p(e);
+    }}
+    function bannerEl(ev, upcoming) {{
+        const div = document.createElement('div');
+        div.className = 'event-banner' + (upcoming ? ' event-upcoming' : ' event-' + ev.kind);
+        div.setAttribute('data-event', ev.key);
+        const pred = ev.predicted ? ' <span class="event-pred">開催予測</span>' : '';
+        const period = fmtPeriod(ev.start, ev.end);
+        const title = upcoming
+            ? 'まもなく開催！ ' + ev.name + pred + '（' + period + '〜）'
+            : ev.name + '開催中！' + pred + '（' + period + '）';
+        const sub = upcoming
+            ? '開始したら上のボタンからエントリーをお忘れなく。'
+            : ev.benefit + ' ※エントリーが必要です。';
+        let link = '';
+        if (ev.url) link = ' <a href="' + ev.url + '" target="_blank" rel="noopener">公式ページでエントリーする</a>';
+        let foot = '';
+        if (['supersale', 'marathon', 'thanksgiving'].includes(ev.kind)) {{
+            foot = '<div class="event-sub">※ふるさと納税はポイント付与の対象外です。条件は公式ページでご確認ください。</div>';
         }}
-        function fmtPeriod(start, end) {{
-            const s = new Date(start), e = new Date(end);
-            const p = (x) => x.getMonth() + 1 + '/' + x.getDate() + ' ' +
-                String(x.getHours()).padStart(2, '0') + ':' + String(x.getMinutes()).padStart(2, '0');
-            return p(s) + '〜' + p(e);
+        div.innerHTML = '<div class="event-title">' + title + '</div>' +
+            '<div class="event-sub">' + sub + link + '</div>' + foot;
+        return div;
+    }}
+    function refreshEventBanners() {{
+        const wrap = document.getElementById('event-banners');
+        if (!wrap) return;
+        const now = jstNow();
+        const show = (list, upcoming) => {{
+            list.forEach(ev => {{
+                const start = new Date(ev.start), end = new Date(ev.end);
+                const isActive = upcoming
+                    ? (start - now > 0 && start - now <= 48 * 3600 * 1000)
+                    : (start <= now && now <= end);
+                if (!isActive) return;
+                const key = ev.key + (upcoming ? '-upcoming' : '');
+                if (wrap.querySelector('[data-event="' + key + '"]')) return;
+                const el = bannerEl(ev, upcoming);
+                el.setAttribute('data-event', key);
+                if (!upcoming) {{
+                    const pre = wrap.querySelector('[data-event="' + ev.key + '-upcoming"]');
+                    if (pre) pre.remove();
+                }}
+                wrap.appendChild(el);
+            }});
+        }};
+        const fiveZero = {{ key: 'five-zero', name: '5と0のつく日',
+            benefit: 'エントリー＆楽天カード利用でポイント5倍',
+            url: null, predicted: false, kind: 'five-zero',
+            start: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0).toISOString(),
+            end: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59).toISOString() }};
+        const all = EVENT_DATA.active.concat(EVENT_DATA.upcoming);
+        if ([5, 10, 15, 20, 25, 30].includes(now.getDate()) &&
+            !all.some(e => e.key === 'five-zero')) {{
+            all.push(fiveZero);
         }}
-        function bannerEl(ev, upcoming) {{
-            const div = document.createElement('div');
-            div.className = 'event-banner' + (upcoming ? ' event-upcoming' : ' event-' + ev.kind);
-            div.setAttribute('data-event', ev.key);
-            const pred = ev.predicted ? ' <span class="event-pred">開催予測</span>' : '';
-            const period = fmtPeriod(ev.start, ev.end);
-            const title = upcoming
-                ? 'まもなく開催！ ' + ev.name + pred + '（' + period + '〜）'
-                : ev.name + '開催中！' + pred + '（' + period + '）';
-            const sub = upcoming
-                ? '開始したら上のボタンからエントリーをお忘れなく。'
-                : ev.benefit + ' ※エントリーが必要です。';
-            let link = '';
-            if (ev.url) link = ' <a href="' + ev.url + '" target="_blank" rel="noopener">公式ページでエントリーする</a>';
-            let foot = '';
-            if (['supersale', 'marathon', 'thanksgiving'].includes(ev.kind)) {{
-                foot = '<div class="event-sub">※ふるさと納税はポイント付与の対象外です。条件は公式ページでご確認ください。</div>';
-            }}
-            div.innerHTML = '<div class="event-title">' + title + '</div>' +
-                '<div class="event-sub">' + sub + link + '</div>' + foot;
-            return div;
-        }}
-        function refreshEventBanners() {{
-            const wrap = document.getElementById('event-banners');
-            if (!wrap) return;
-            const now = jstNow();
-            const show = (list, upcoming) => {{
-                list.forEach(ev => {{
-                    const start = new Date(ev.start), end = new Date(ev.end);
-                    const isActive = upcoming
-                        ? (start - now > 0 && start - now <= 48 * 3600 * 1000)
-                        : (start <= now && now <= end);
-                    if (!isActive) return;
-                    const key = ev.key + (upcoming ? '-upcoming' : '');
-                    if (wrap.querySelector('[data-event="' + key + '"]')) return;
-                    const el = bannerEl(ev, upcoming);
-                    el.setAttribute('data-event', key);
-                    // 開催中のバナーが出たら、同じイベントの「まもなく開催」予告は消す
-                    if (!upcoming) {{
-                        const pre = wrap.querySelector('[data-event="' + ev.key + '-upcoming"]');
-                        if (pre) pre.remove();
-                    }}
-                    wrap.appendChild(el);
-                }});
-            }};
-            // 5と0のつく日はクライアント側でも判定(日付ルール)
-            const fiveZero = {{ key: 'five-zero', name: '5と0のつく日',
-                benefit: 'エントリー＆楽天カード利用でポイント5倍',
-                url: null, predicted: false, kind: 'five-zero',
-                start: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0).toISOString(),
-                end: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59).toISOString() }};
-            const all = EVENT_DATA.active.concat(EVENT_DATA.upcoming);
-            if ([5, 10, 15, 20, 25, 30].includes(now.getDate()) &&
-                !all.some(e => e.key === 'five-zero')) {{
-                all.push(fiveZero);
-            }}
-            show(all.filter(e => EVENT_DATA.active.some(a => a.key === e.key) || e.key === 'five-zero'), false);
-            show(all.filter(e => EVENT_DATA.upcoming.some(a => a.key === e.key)), true);
-        }}
-        document.addEventListener('DOMContentLoaded', refreshEventBanners);
+        show(all.filter(e => EVENT_DATA.active.some(a => a.key === e.key) || e.key === 'five-zero'), false);
+        show(all.filter(e => EVENT_DATA.upcoming.some(a => a.key === e.key)), true);
+    }}
+    document.addEventListener('DOMContentLoaded', refreshEventBanners);
     </script>
 </body>
 </html>
 """
+    return head_html + body_html
 
-    return html_content
 
-
+# ==========================================
+# メイン処理
+# ==========================================
 def main():
-    all_data = {}
+    jst = timezone(timedelta(hours=9))
+    now = datetime.now(jst)
+    now_str = now.strftime("%Y-%m-%d %H:%M")
+
+    from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            locale="ja-JP"
-        )
-        page = context.new_page()
-        for cat in CATEGORIES:
-            print(f"Scraping: {cat['name']} ({cat['keyword']})")
-            all_data[cat["id"]] = scrape_rakuten_keyword(page, cat["keyword"], limit=15)
+        page = browser.new_page()
+        all_data = {}
+        # 既存5ジャンル + 新規3ジャンル(ふるさと納税は既存5ジャンルに含まれる)
+        for cat in CATEGORIES + SEASONAL_KEYWORDS:
+            try:
+                items = scrape_rakuten_keyword(page, cat["keyword"], limit=15)
+                print(f"[{now_str}] {cat['name']}: {len(items)}件取得")
+                all_data[cat["id"]] = items
+            except Exception as e:
+                print(f"[{now_str}] {cat['name']} 取得失敗: {e}")
+                all_data[cat["id"]] = []
         browser.close()
 
-    now_jst = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=9)
-    active, upcoming = detect_events(now_jst)
-    print("Active events:", [e["name"] for e in active] or "なし")
-    print("Upcoming events:", [e["name"] for e in upcoming] or "なし")
-
-    html_content = generate_html(all_data, now=now_jst)
+    events = detect_events(now)
+    html_out = generate_html(all_data, now, events)
     with open("index.html", "w", encoding="utf-8") as f:
-        f.write(html_content)
-    print("Successfully generated multi-category index.html")
+        f.write(html_out)
+
+    # 季節特化ページ4件 (専用URL・専用SEO)
+    for cat in SEASONAL_CATEGORIES:
+        items = all_data.get(cat["id"], [])
+        page_html = build_category_page(cat, items, now, events)
+        out_dir = cat["slug"]
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "index.html"), "w", encoding="utf-8") as f:
+            f.write(page_html)
+        print(f"[{now_str}] 特化ページ生成: {out_dir}/index.html ({len(items)}件)")
+
+    # sitemap.xml / robots.txt / featured.json (X自動投稿の元ネタ)
+    with open("sitemap.xml", "w", encoding="utf-8") as f:
+        f.write(build_sitemap_xml(now))
+    with open("robots.txt", "w", encoding="utf-8") as f:
+        f.write(build_robots_txt())
+    with open("featured.json", "w", encoding="utf-8") as f:
+        f.write(build_featured_json(all_data, now, events))
+
+    print(f"[{now_str}] index.html, 特化ページ4件, sitemap.xml, robots.txt, featured.json を更新しました")
 
 
 if __name__ == "__main__":
