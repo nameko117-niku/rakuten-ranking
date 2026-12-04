@@ -106,6 +106,10 @@ def detect_events(now):
     各 dict: {key, name, benefit, url, predicted, start, end, kind}
     kind は "supersale" / "marathon" / "thanksgiving" / "five-zero"。
     """
+    # now にはタイムゾーン付き(JST)が渡されることもあるため、比較用に naive JST へ揃える。
+    # (イベントの開始・終了日時はタイムゾーンなしで持っているため、そのままだと
+    #  aware と naive の比較で TypeError になる)
+    now = now.replace(tzinfo=None)
     active, upcoming = [], []
 
     # --- スーパーSALE (四半期ルール: 3・6・9・12月の4日20:00〜11日01:59) ---
@@ -424,7 +428,9 @@ def events_json_for_js(active, upcoming):
             "key": ev["key"], "name": ev["name"], "benefit": ev["benefit"],
             "url": ev.get("url"), "predicted": bool(ev.get("predicted")),
             "kind": ev["kind"],
-            "start": ev["start"].isoformat(), "end": ev["end"].isoformat(),
+            # ISO文字列に +09:00 を付けて日本時間であることを明示(JS側の判定用)
+            "start": ev["start"].isoformat() + "+09:00",
+            "end": ev["end"].isoformat() + "+09:00",
         }
     return {"active": [ser(e) for e in active],
             "upcoming": [ser(e) for e in upcoming]}
