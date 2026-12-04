@@ -54,6 +54,7 @@ v2 の改善点:
 import datetime
 import html
 import json
+import os
 import re
 import urllib.parse
 from playwright.sync_api import sync_playwright
@@ -1187,8 +1188,8 @@ body {{ font-family: -apple-system, "Hiragino Kaku Gothic ProN", "Noto Sans JP",
 # メイン処理
 # ==========================================
 def main():
-    jst = timezone(timedelta(hours=9))
-    now = datetime.now(jst)
+    jst = datetime.timezone(datetime.timedelta(hours=9))
+    now = datetime.datetime.now(jst)
     now_str = now.strftime("%Y-%m-%d %H:%M")
 
     from playwright.sync_api import sync_playwright
